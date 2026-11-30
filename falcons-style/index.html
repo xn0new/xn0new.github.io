@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta content="IE=edge" http-equiv="X-UA-Compatible" />
+        <meta content="text/html; charset=utf-8" http-equiv="content-type" />
+        <meta content="width=device-width, initial-scale=1" name="viewport" />
+
+        
+        <meta name="robots" content="index,follow">
+        <meta name="googlebot" content="index,follow">
+
+        <meta name="google" content="nositelinkssearchbox">
+        <meta name="google" content="notranslate">
+        
+
+        
+
+
+
+        
+        <link href="https://xn0new.github.io/style.css" rel="stylesheet" />
+        
+        <title>
+    Falcon&#39;s Style: PE/PE+ In-Memory Loading - Xn0new
+</title>
+        </script>
+    </head>
+    <body>
+        <script>
+            function get_theme() {
+                return localStorage.getItem('prefers-color') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+            }
+
+            /**
+             * This code is required here to avoid flickering the light theme when the dark theme is chosen.
+             */
+            function evaluate_prefers_color() {
+                const s = get_theme();
+                if (s === 'dark') {
+                    document.body.classList.add('dark');
+                } else if (s === 'light') {
+                    document.body.classList.remove('dark');
+                } else if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+                    document.body.classList.add('dark');
+                }
+            }
+        </script>
+        
+    <main class="article-content">
+        <p><a href="..">..</a>/falcons-style</p>
+        
+        <h1>Falcon&#39;s Style: PE/PE+ In-Memory Loading</h1>
+        <p>Published: <time>2026-11-30</time></p>
+        
+        <hr />
+        <p><img src="/falcon.jpg" alt="Falcon" /></p>
+<style>
+.pe-toc {
+    counter-reset: toc-h1;
+    list-style: none;
+    padding-left: 0;
+}
+.pe-toc > li {
+    counter-increment: toc-h1;
+    margin: 0.35rem 0;
+}
+.pe-toc > li::before {
+    content: counter(toc-h1) ". ";
+    font-weight: 600;
+}
+.pe-toc ol {
+    counter-reset: toc-h2;
+    list-style: none;
+    margin: 0.25rem 0 0.5rem 1.4rem;
+    padding-left: 0;
+}
+.pe-toc ol > li {
+    counter-increment: toc-h2;
+    margin: 0.25rem 0;
+}
+.pe-toc ol > li::before {
+    content: counter(toc-h1) "." counter(toc-h2) " ";
+    font-weight: 600;
+}
+.pe-toc a {
+    text-decoration: none;
+}
+.pe-toc a:hover {
+    text-decoration: underline;
+}
+</style>
+<nav aria-label="Table of contents">
+<h2>Table of contents</h2>
+<ol class="pe-toc">
+    <li><a href="#introduction">Introduction</a></li>
+    <li>
+        <a href="#pe-internals">PE/PE+ Internals</a>
+        <ol>
+            <li><a href="#dos-header">DOS Header</a></li>
+            <li><a href="#nt-headers">NT Headers and Optional Header</a></li>
+            <li><a href="#rva-va-file-offset">RVA, VA, and File Offsets</a></li>
+            <li><a href="#sections">Section Table and Image Layout</a></li>
+            <li><a href="#base-relocations">Base Relocations</a></li>
+            <li><a href="#imports-iat">Imports and the Import Address Table</a></li>
+            <li><a href="#delay-imports">Delay-Loaded Imports</a></li>
+            <li><a href="#tls-callbacks">TLS Directory and TLS Callbacks</a></li>
+        </ol>
+    </li>
+    <li>
+        <a href="#falcon">Falcon: Project Overview and Usage</a>
+        <ol>
+            <li><a href="#building-falcon">Building Falcon</a></li>
+            <li><a href="#running-falcon">Running Falcon</a></li>
+        </ol>
+    </li>
+    <li><a href="#conclusion">Conclusion</a></li>
+</ol>
+</nav>
+<hr />
+<h2 id="1-introduction">1. Introduction</h2>
+<p>Loading a Portable Executable (PE) image from memory instead of asking the Windows image loader to load it as a conventional executable or DLL is commonly called <em>manual mapping</em> or <em>reflective loading</em>. The technique is relevant to both legitimate software research and offensive security. It is also an area where implementation details matter: mapping the file's bytes into an allocation is not, by itself, equivalent to loading a Windows image.</p>
+<p>A PE image contains more than machine instructions. Its headers describe the target architecture, memory layout, section permissions, imported functions, base-relocation fixups, thread-local storage (TLS), exception/unwind metadata, and other loader-consumed directories. A loader must interpret the structures correctly and perform the operations required by the image before its code can safely execute.</p>
+<p>Falcon explores this problem with an additional transformation: XOR-based section encryption. Rather than storing selected section contents in their original form, Falcon stores encrypted bytes and relies on its custom in-memory loader to restore them at runtime. The PE format is therefore not just a file format to parse; it defines the metadata needed to reconstruct a usable image.</p>
+<p>This article first establishes the PE/PE+ structures relevant to that process. It then covers base relocations, imports and the Import Address Table (IAT), delay-loaded imports, and TLS callbacks. These topics are especially important because they are distinct loader responsibilities and cannot be replaced by simply copying section data into memory.</p>
+<blockquote>
+<p><strong>Scope.</strong> PE32 and PE32+ are the two optional-header formats discussed here. PE32 is commonly associated with 32-bit x86 images, while PE32+ is commonly associated with 64-bit images such as AMD64. The optional-header format and the COFF <code>Machine</code> field are separate pieces of information; do not identify an image's architecture from the optional-header format alone. This discussion focuses on x86 and AMD64 and does not attempt to describe every Windows architecture or every part of the native Windows loader.</p>
+</blockquote>
+<h2 id="2-pe-pe-internals">2. PE/PE+ Internals</h2>
+<p>The Portable Executable format is used by Windows executables, DLLs, and several other image types. The format is based on the Common Object File Format (COFF), with Windows-specific headers, directories, and conventions.</p>
+<p>A PE file has a sequence of headers followed by section data. The headers describe how the image is laid out and where the loader can find additional structures. The section table describes the image's sections, while the <em>Data Directory</em> array points to structures such as the import table, base-relocation table, TLS directory, and delay-import directory.</p>
+<p>The Windows loader performs substantially more work than a basic file reader. It reserves and commits virtual memory, maps section contents, applies relocations when necessary, resolves dependencies and imports, establishes runtime state, and invokes initialization routines in the appropriate circumstances. A custom loader must decide which of these responsibilities it supports. A partial implementation may work for a simple test binary while failing on ordinary compiler-generated features.</p>
+<h3 id="2-1-dos-header">2.1 DOS Header</h3>
+<p>The DOS header is the first structure in a conventional PE image. It preserves compatibility with the DOS executable format and, most importantly for PE parsing, contains <code>e_lfanew</code>: a file offset to the PE signature and NT headers.</p>
+<p>The relevant structure is defined by the Windows SDK as <code>IMAGE_DOS_HEADER</code>:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="c"><span class="giallo-l"><span style="color: #F97583;">typedef struct</span><span> _IMAGE_DOS_HEADER {</span></span>
+<span class="giallo-l"><span>    WORD e_magic;</span><span style="color: #6A737D;">       // DOS signature: IMAGE_DOS_SIGNATURE (&quot;MZ&quot;)</span></span>
+<span class="giallo-l"><span>    WORD e_cblp;</span></span>
+<span class="giallo-l"><span>    WORD e_cp;</span></span>
+<span class="giallo-l"><span>    WORD e_crlc;</span></span>
+<span class="giallo-l"><span>    WORD e_cparhdr;</span></span>
+<span class="giallo-l"><span>    WORD e_minalloc;</span></span>
+<span class="giallo-l"><span>    WORD e_maxalloc;</span></span>
+<span class="giallo-l"><span>    WORD e_ss;</span></span>
+<span class="giallo-l"><span>    WORD e_sp;</span></span>
+<span class="giallo-l"><span>    WORD e_csum;</span></span>
+<span class="giallo-l"><span>    WORD e_ip;</span></span>
+<span class="giallo-l"><span>    WORD e_cs;</span></span>
+<span class="giallo-l"><span>    WORD e_lfarlc;</span></span>
+<span class="giallo-l"><span>    WORD e_ovno;</span></span>
+<span class="giallo-l"><span>    WORD </span><span style="color: #FFAB70;">e_res</span><span>[</span><span style="color: #79B8FF;">4</span><span>];</span></span>
+<span class="giallo-l"><span>    WORD e_oemid;</span></span>
+<span class="giallo-l"><span>    WORD e_oeminfo;</span></span>
+<span class="giallo-l"><span>    WORD </span><span style="color: #FFAB70;">e_res2</span><span>[</span><span style="color: #79B8FF;">10</span><span>];</span></span>
+<span class="giallo-l"><span>    LONG e_lfanew;</span><span style="color: #6A737D;">      // File offset of the PE signature</span></span>
+<span class="giallo-l"><span>} IMAGE_DOS_HEADER;</span></span></code></pre>
+<p>Two fields are particularly important:</p>
+<ul>
+<li><strong><code>e_magic</code></strong> identifies the DOS header. Its expected value is <code>IMAGE_DOS_SIGNATURE</code>, which is <code>0x5A4D</code> (the bytes <code>MZ</code> in little-endian order).</li>
+<li><strong><code>e_lfanew</code></strong> gives the <em>file offset</em> of the PE signature. It is not an RVA and must be validated before it is used.</li>
+</ul>
+<p>A parser should not blindly trust <code>e_lfanew</code>. It must verify that the offset is non-negative, that the expected number of bytes is available at that location, and that the PE signature and subsequent headers fit within the input buffer. This matters for correctness as well as security: malformed PE files can contain offsets and sizes that would otherwise cause out-of-bounds reads.</p>
+<h3 id="2-2-nt-headers-and-optional-header">2.2 NT Headers and Optional Header</h3>
+<p>The NT headers begin at the file offset specified by <code>e_lfanew</code>. They consist of the four-byte PE signature, an <code>IMAGE_FILE_HEADER</code> (the COFF header), and an optional header.</p>
+<p>The Windows SDK defines separate structures for PE32 and PE32+:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="c"><span class="giallo-l"><span style="color: #F97583;">typedef struct</span><span> _IMAGE_NT_HEADERS32 {</span></span>
+<span class="giallo-l"><span>    DWORD Signature;</span><span style="color: #6A737D;">                    // &quot;PE\0\0&quot;</span></span>
+<span class="giallo-l"><span>    IMAGE_FILE_HEADER FileHeader;</span></span>
+<span class="giallo-l"><span>    IMAGE_OPTIONAL_HEADER32 OptionalHeader;</span></span>
+<span class="giallo-l"><span>} IMAGE_NT_HEADERS32;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: #F97583;">typedef struct</span><span> _IMAGE_NT_HEADERS64 {</span></span>
+<span class="giallo-l"><span>    DWORD Signature;</span><span style="color: #6A737D;">                    // &quot;PE\0\0&quot;</span></span>
+<span class="giallo-l"><span>    IMAGE_FILE_HEADER FileHeader;</span></span>
+<span class="giallo-l"><span>    IMAGE_OPTIONAL_HEADER64 OptionalHeader;</span></span>
+<span class="giallo-l"><span>} IMAGE_NT_HEADERS64;</span></span></code></pre>
+<p>The PE signature is <code>IMAGE_NT_SIGNATURE</code> (<code>0x00004550</code>, or <code>PE\0\0</code> in little-endian byte order). It is the same for PE32 and PE32+.</p>
+<p>The <strong>COFF file header</strong> contains metadata about the image, including:</p>
+<ul>
+<li><code>Machine</code>: the target machine type, such as <code>IMAGE_FILE_MACHINE_I386</code> or <code>IMAGE_FILE_MACHINE_AMD64</code>.</li>
+<li><code>NumberOfSections</code>: the number of entries in the section table.</li>
+<li><code>SizeOfOptionalHeader</code>: the size of the optional header in bytes.</li>
+<li><code>Characteristics</code>: flags describing properties of the file, including whether it is an executable image or a DLL.</li>
+</ul>
+<p>The <strong>optional header</strong> is not optional for an executable image. It contains information required to construct the image in memory. Despite sharing a common conceptual layout, PE32 and PE32+ differ in important field widths. For example, <code>ImageBase</code> is 32 bits in PE32 and 64 bits in PE32+. The <code>Magic</code> field identifies the optional-header format: <code>0x10B</code> for PE32 and <code>0x20B</code> for PE32+.</p>
+<p>Fields commonly needed by a loader include:</p>
+<table><thead><tr><th>Field</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>AddressOfEntryPoint</code></td><td>RVA of the image entry point. A value of zero means no entry point is specified.</td></tr>
+<tr><td><code>ImageBase</code></td><td>Preferred virtual base address of the image.</td></tr>
+<tr><td><code>SectionAlignment</code></td><td>Alignment of sections when mapped into memory.</td></tr>
+<tr><td><code>FileAlignment</code></td><td>Alignment of section data in the file.</td></tr>
+<tr><td><code>SizeOfImage</code></td><td>Total virtual size of the image, rounded according to image-alignment requirements.</td></tr>
+<tr><td><code>SizeOfHeaders</code></td><td>Size of the headers when represented in the mapped image.</td></tr>
+<tr><td><code>NumberOfRvaAndSizes</code></td><td>Number of valid entries in the data-directory array.</td></tr>
+<tr><td><code>DataDirectory</code></td><td>Array of address-and-size pairs describing loader-relevant tables and other directories.</td></tr>
+</tbody></table>
+<p>The <code>DataDirectory</code> array is especially important. Its entries are indexed by constants such as <code>IMAGE_DIRECTORY_ENTRY_IMPORT</code>, <code>IMAGE_DIRECTORY_ENTRY_BASERELOC</code>, <code>IMAGE_DIRECTORY_ENTRY_TLS</code>, and <code>IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT</code>. Each entry contains an address and a size. For most directories, the address is an RVA; the <strong>Security/Certificate Table is an important exception</strong>, because its address is a file offset rather than an RVA.</p>
+<p>A parser must check <code>NumberOfRvaAndSizes</code> before accessing a directory entry. It must also validate the directory's address and size against the image's bounds. A zero address and zero size generally indicate that the directory is absent.</p>
+<h3 id="2-3-rva-va-and-file-offsets">2.3 RVA, VA, and File Offsets</h3>
+<p>Correctly distinguishing the different address types is essential when parsing or mapping a PE image.</p>
+<ul>
+<li><strong>File offset:</strong> A byte position in the PE file as stored on disk.</li>
+<li><strong>RVA (Relative Virtual Address):</strong> An address relative to the image base after the image has been mapped.</li>
+<li><strong>VA (Virtual Address):</strong> An address in the process's virtual address space.</li>
+</ul>
+<p>For a mapped image:</p>
+<p>[
+VA = ActualImageBase + RVA
+]</p>
+<p>For an image loaded at its preferred base:</p>
+<p>[
+VA = PreferredImageBase + RVA
+]</p>
+<p>An RVA is not generally equal to a file offset. To translate an RVA that belongs to a section into a file offset, locate the section whose virtual range contains the RVA and use its section metadata:</p>
+<p>[
+FileOffset = PointerToRawData + (RVA - VirtualAddress)
+]</p>
+<p>This translation is valid only when the requested bytes are actually backed by raw file data. If an RVA falls in a zero-filled virtual tail (for example, where <code>VirtualSize</code> exceeds <code>SizeOfRawData</code>), there may be no corresponding bytes in the file. Header RVAs also need to be handled separately, using the header layout and <code>SizeOfHeaders</code>.</p>
+<p>A robust parser should use checked arithmetic for every offset and size calculation. It should not assume that section names such as <code>.text</code>, <code>.data</code>, or <code>.rdata</code> determine a section's meaning; the section table's addresses, sizes, and characteristics are the authoritative metadata.</p>
+<h3 id="2-4-section-table-and-image-layout">2.4 Section Table and Image Layout</h3>
+<p>The section table immediately follows the optional header. It contains one <code>IMAGE_SECTION_HEADER</code> for each section, with the number of entries specified by <code>NumberOfSections</code>.</p>
+<p>Important fields include:</p>
+<table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>Name</code></td><td>Short section name, commonly <code>.text</code>, <code>.rdata</code>, <code>.data</code>, or <code>.reloc</code>. Names are descriptive, not authoritative.</td></tr>
+<tr><td><code>VirtualAddress</code></td><td>RVA at which the section begins in the mapped image.</td></tr>
+<tr><td><code>VirtualSize</code></td><td>Size of the section when mapped into memory.</td></tr>
+<tr><td><code>PointerToRawData</code></td><td>File offset of the section's raw data.</td></tr>
+<tr><td><code>SizeOfRawData</code></td><td>Size of the section's data in the file.</td></tr>
+<tr><td><code>Characteristics</code></td><td>Flags describing properties such as readable, writable, or executable.</td></tr>
+</tbody></table>
+<p>The file layout and memory layout are different. On disk, section data is located using <code>PointerToRawData</code> and <code>SizeOfRawData</code>, with file-alignment constraints. In memory, the section begins at <code>ImageBase + VirtualAddress</code>, and its mapped extent follows the image's virtual layout and section-alignment rules. When <code>VirtualSize</code> is larger than <code>SizeOfRawData</code>, the remaining virtual range is zero-initialized; when raw data is larger, the loader's mapping rules and alignment determine how the data is represented.</p>
+<p>A loader must not simply concatenate section data. It must construct the image at the correct RVAs, account for headers and alignment, initialize zero-filled regions, and apply the section's intended memory protections. A typical image has executable code in a read/execute section, read-only data in a read-only section, and mutable globals in a read/write section, but these conventions are not guaranteed by section names.</p>
+<h3 id="2-5-base-relocations">2.5 Base Relocations</h3>
+<p>A PE image is linked with a preferred base address, stored in <code>OptionalHeader.ImageBase</code>. The preferred base is not a guarantee that the image will be mapped there. Address-space layout randomization (ASLR), an address-space collision, or the loader's allocation strategy can cause the image to be mapped at a different base.</p>
+<p>When the actual base differs from the preferred base, absolute addresses embedded in the image may need adjustment. The <strong>Base Relocation Table</strong> describes the locations and types of those fixups. Its address and size are provided by the <code>IMAGE_DIRECTORY_ENTRY_BASERELOC</code> data-directory entry.</p>
+<p>The table is divided into relocation blocks. Each block describes relocations associated with a 4-KiB page:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="c"><span class="giallo-l"><span style="color: #F97583;">typedef struct</span><span> _IMAGE_BASE_RELOCATION {</span></span>
+<span class="giallo-l"><span>    DWORD VirtualAddress;</span><span style="color: #6A737D;"> // Page RVA</span></span>
+<span class="giallo-l"><span>    DWORD SizeOfBlock;</span><span style="color: #6A737D;">    // Header plus relocation entries</span></span>
+<span class="giallo-l"><span>} IMAGE_BASE_RELOCATION;</span></span></code></pre>
+<p>The block header is followed by an array of 16-bit relocation entries. Each entry contains a four-bit relocation type in the high bits and a twelve-bit offset in the low bits:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="c"><span class="giallo-l"><span style="color: #F97583;">#define</span><span style="color: #B392F0;"> IMAGE_RELOC_TYPE</span><span>(</span><span style="color: #FFAB70;">value</span><span>)   ((value)</span><span style="color: #F97583;"> &gt;&gt;</span><span style="color: #79B8FF;"> 12</span><span>)</span></span>
+<span class="giallo-l"><span style="color: #F97583;">#define</span><span style="color: #B392F0;"> IMAGE_RELOC_OFFSET</span><span>(</span><span style="color: #FFAB70;">value</span><span>) ((value)</span><span style="color: #F97583;"> &amp; 0x</span><span style="color: #79B8FF;">0FFF</span><span>)</span></span></code></pre>
+<p>The address to be fixed is calculated as:</p>
+<p>[
+FixupRVA = Block.VirtualAddress + Entry.Offset
+]</p>
+<p>The relocation delta is:</p>
+<p>[
+Delta = ActualImageBase - PreferredImageBase
+]</p>
+<p>The loader applies the operation specified by the relocation type to the value stored at the fixup location. The types most relevant to x86 and AMD64 are:</p>
+<table><thead><tr><th>Relocation type</th><th style="text-align: right">Value</th><th>Operation</th></tr></thead><tbody>
+<tr><td><code>IMAGE_REL_BASED_ABSOLUTE</code></td><td style="text-align: right">0</td><td>No operation; commonly used as padding.</td></tr>
+<tr><td><code>IMAGE_REL_BASED_HIGHLOW</code></td><td style="text-align: right">3</td><td>Adds the 32-bit relocation delta to a 32-bit field. Commonly used by PE32 images.</td></tr>
+<tr><td><code>IMAGE_REL_BASED_DIR64</code></td><td style="text-align: right">10</td><td>Adds the 64-bit relocation delta to a 64-bit field. Commonly used by PE32+ images.</td></tr>
+</tbody></table>
+<p>The exact relocation operation is architecture- and type-dependent; a loader must not treat every entry as a pointer-sized addition. It must also validate each block's <code>SizeOfBlock</code>, ensure the entry array fits inside the relocation directory, and verify that every computed fixup lies within the mapped image.</p>
+<p>If the image is loaded at its preferred base, the relocation delta is zero and no fixups are required. If the image must be loaded elsewhere but has no usable relocation information (for example, relocations were stripped), it generally cannot be relocated safely. In that situation, a loader must fail rather than assume that the image will execute correctly.</p>
+<h3 id="2-6-imports-and-the-import-address-table-iat">2.6 Imports and the Import Address Table (IAT)</h3>
+<p>Most Windows programs call functions implemented in other modules, usually DLLs. The import directory describes the modules and symbols on which an image depends. The loader uses this information to locate the required modules and resolve each imported function to its address in the process.</p>
+<p>The import directory is identified by <code>IMAGE_DIRECTORY_ENTRY_IMPORT</code>. It contains a null-terminated array of <code>IMAGE_IMPORT_DESCRIPTOR</code> structures. Each descriptor describes one imported DLL. The important fields are:</p>
+<ul>
+<li><code>Name</code>: RVA of the imported DLL's null-terminated name.</li>
+<li><code>OriginalFirstThunk</code>: RVA of the Import Lookup Table (ILT), also commonly called the Import Name Table (INT).</li>
+<li><code>FirstThunk</code>: RVA of the Import Address Table (IAT).</li>
+</ul>
+<p>The ILT/INT describes <em>what</em> is imported. Its entries identify functions either by name or by ordinal. A name-based entry points to an <code>IMAGE_IMPORT_BY_NAME</code> structure, which contains a two-byte hint followed by the function's null-terminated name. An ordinal import encodes the ordinal in the low bits and sets the architecture-specific high-bit flag (<code>IMAGE_ORDINAL_FLAG32</code> or <code>IMAGE_ORDINAL_FLAG64</code>).</p>
+<p>The IAT is the table used by the program at runtime. Before import resolution, its entries commonly contain the same lookup information as the ILT. During loading, the loader replaces each IAT entry with the resolved function address. Code generated by the compiler can then call through the IAT without performing a name lookup on every call.</p>
+<p>The distinction between the lookup table and the address table matters. <code>OriginalFirstThunk</code> normally identifies the ILT/INT, while <code>FirstThunk</code> identifies the IAT. If <code>OriginalFirstThunk</code> is zero, the IAT may also serve as the lookup source, depending on the image's layout and state. A parser must not assume that a separate ILT always exists.</p>
+<p>At a high level, import resolution involves the following work:</p>
+<ol>
+<li>Iterate over <code>IMAGE_IMPORT_DESCRIPTOR</code> entries until the all-zero terminator.</li>
+<li>Read and validate the DLL name.</li>
+<li>Load or locate the required module, following the applicable Windows module-search and dependency rules.</li>
+<li>Iterate over the lookup entries until the null terminator.</li>
+<li>Resolve each entry by name or ordinal against the module's exports.</li>
+<li>Write the resolved function address into the corresponding IAT slot.</li>
+</ol>
+<p>Real-world resolution has details beyond this simplified sequence. Export forwarding, API-set contracts, module identity and search rules, dependency lifetime, and error handling can all affect the result. A custom loader that resolves only straightforward name-based imports should be described as supporting that subset, not as implementing the complete Windows loader.</p>
+<p>The IAT itself is identified by <code>IMAGE_DIRECTORY_ENTRY_IAT</code>, but the import descriptors remain the primary source for determining which DLL and symbol each slot represents. After the loader writes function addresses into the IAT, the memory protection of the relevant pages should be consistent with the image's intended runtime permissions.</p>
+<h3 id="2-7-delay-loaded-imports">2.7 Delay-Loaded Imports</h3>
+<p>Delay loading is an optimization that postpones loading a DLL and resolving its imported functions until the program first uses one of them. It differs from ordinary imports: a normal import dependency is resolved as part of image loading, whereas a delay-loaded dependency can remain unresolved until the first call that requires it.</p>
+<p>The delay-import directory is identified by <code>IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT</code>. It contains a null-terminated array of <code>ImgDelayDescr</code> / <code>IMAGE_DELAYLOAD_DESCRIPTOR</code> records. A descriptor contains fields for:</p>
+<ul>
+<li>Attributes, including the <code>RvaBased</code> flag.</li>
+<li>The DLL name.</li>
+<li>A location used to store the loaded module handle.</li>
+<li>The delay IAT (often called the delay-load IAT or DIAT).</li>
+<li>The delay import name table (INT).</li>
+<li>Optional bound and unload delay-IAT tables.</li>
+<li>A timestamp associated with binding.</li>
+</ul>
+<p>For current toolchains, the <code>RvaBased</code> attribute is normally set, meaning the descriptor's address fields are RVAs. Older descriptor formats can use VAs when this bit is clear. A parser must inspect the attribute rather than assuming that every field has the same address interpretation.</p>
+<p>The delay IAT initially contains entries that route calls through the delay-load helper. On the first call, the helper loads the DLL, resolves the requested symbol, updates the corresponding delay-IAT entry with the function address, and transfers control to the resolved function. Subsequent calls can then go directly through the updated slot.</p>
+<p>The optional <strong>bound delay-IAT</strong> stores precomputed addresses for a bound image, while the optional <strong>unload delay-IAT</strong> preserves the original thunk values so that the delay-load state can be restored if the module is explicitly unloaded. These tables are not guaranteed to be present.</p>
+<p>A custom loader has to make an explicit choice about delay imports:</p>
+<ul>
+<li><strong>Eager resolution:</strong> Resolve every delay import during the initial loading phase. This is simpler, but it removes the deferred-loading behavior.</li>
+<li><strong>Delay-helper support:</strong> Preserve the delay-load mechanism and provide a compatible helper path that loads the module and patches the delay IAT on first use.</li>
+<li><strong>Unsupported:</strong> Reject images that contain delay imports, or clearly document that they are outside the loader's supported feature set.</li>
+</ul>
+<p>Merely resolving the ordinary import directory does not resolve delay imports. The two directories are separate and must be handled deliberately.</p>
+<h3 id="2-8-tls-directory-and-tls-callbacks">2.8 TLS Directory and TLS Callbacks</h3>
+<p>Thread Local Storage (TLS) provides storage that is unique to each thread. A PE image can contain a TLS data template and a TLS directory describing how the loader should initialize that storage. The TLS directory is identified by <code>IMAGE_DIRECTORY_ENTRY_TLS</code>.</p>
+<p>The PE32 and PE32+ versions of <code>IMAGE_TLS_DIRECTORY</code> contain pointer-sized address fields. In particular, <code>StartAddressOfRawData</code>, <code>EndAddressOfRawData</code>, <code>AddressOfIndex</code>, and <code>AddressOfCallBacks</code> are <strong>virtual addresses</strong>, not RVAs. This is an important distinction: these fields normally require relocation when the image is not loaded at its preferred base.</p>
+<p>The directory describes:</p>
+<ul>
+<li><strong><code>StartAddressOfRawData</code> and <code>EndAddressOfRawData</code>:</strong> The range of the initial TLS data template.</li>
+<li><strong><code>AddressOfIndex</code>:</strong> The address where the loader writes the module's TLS index.</li>
+<li><strong><code>AddressOfCallBacks</code>:</strong> A pointer to a null-terminated array of callback function pointers.</li>
+<li><strong><code>SizeOfZeroFill</code>:</strong> Additional zero-filled bytes in each thread's TLS data.</li>
+<li><strong><code>Characteristics</code>:</strong> Alignment-related information for the TLS data.</li>
+</ul>
+<p>TLS callbacks are initialization routines registered by the image. The callback array is terminated by a null pointer. Each callback uses the <code>PIMAGE_TLS_CALLBACK</code> signature:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="c"><span class="giallo-l"><span style="color: #F97583;">typedef</span><span style="color: #B392F0;"> VOID</span><span> (NTAPI </span><span style="color: #F97583;">*</span><span style="color: #FFAB70;">PIMAGE_TLS_CALLBACK</span><span>)(</span></span>
+<span class="giallo-l"><span>    PVOID DllHandle,</span></span>
+<span class="giallo-l"><span>    DWORD Reason,</span></span>
+<span class="giallo-l"><span>    PVOID Reserved</span></span>
+<span class="giallo-l"><span>);</span></span></code></pre>
+<p>The <code>Reason</code> parameter uses the same process/thread notification values commonly seen by DLL entry points, including <code>DLL_PROCESS_ATTACH</code>, <code>DLL_THREAD_ATTACH</code>, <code>DLL_THREAD_DETACH</code>, and <code>DLL_PROCESS_DETACH</code>.</p>
+<p>For process initialization, TLS callbacks are invoked before the image's normal entry point receives its process-attach notification. They can also be invoked for thread attach and detach events. Consequently, a loader that jumps directly to <code>AddressOfEntryPoint</code> without processing TLS may skip initialization that the program expects to have happened first.</p>
+<p>TLS support is more involved than calling the callback array. A complete implementation may need to allocate and initialize per-thread TLS data, assign and store the module's TLS index, account for zero-fill and alignment, and arrange the appropriate notifications for threads. The Windows loader coordinates this state with the process's thread environment. A custom mapper that only calls the callbacks but does not establish the TLS state is not providing general static-TLS support.</p>
+<p>There are also ordering and lifecycle considerations. Callback pointers must be interpreted using the correct image base and relocation state; the callback list must be bounded and validated; and callbacks should be invoked with the correct notification reason and in the required initialization sequence. A callback can execute arbitrary code, so it must not be treated as passive metadata.</p>
+<p>For Falcon, TLS should therefore be treated as a distinct loader feature. If the implementation supports only callback invocation and not the full static-TLS lifecycle, that limitation should be stated explicitly. It is more accurate to document a well-defined supported subset than to claim complete TLS compatibility.</p>
+<h2 id="3-falcon-project-overview-and-usage">3. Falcon: Project Overview and Usage</h2>
+<p>A useful implementation description should cover at least:</p>
+<ol>
+<li><strong>Input validation:</strong> How Falcon validates the DOS header, NT headers, optional-header format, section table, and all referenced ranges before using them.</li>
+<li><strong>Image allocation and mapping:</strong> How it chooses the allocation base, maps headers and sections to their RVAs, handles zero-filled memory, and applies section permissions.</li>
+<li><strong>Section decryption:</strong> Which sections are encrypted, how the XOR key and encrypted data are represented, and at what point the original bytes are restored.</li>
+<li><strong>Relocations:</strong> Which relocation types and architectures are supported, and what happens when relocations are missing or malformed.</li>
+<li><strong>Imports:</strong> Whether imports are resolved by name and ordinal, how dependencies are located, and whether forwarded exports and API-set contracts are supported.</li>
+<li><strong>Delay imports:</strong> Whether Falcon resolves them eagerly, implements delayed resolution, or rejects images that use them.</li>
+<li><strong>TLS:</strong> Whether Falcon initializes static TLS, assigns a TLS index, invokes TLS callbacks, and handles thread notifications—or explicitly does not support those operations.</li>
+<li><strong>Entry-point transfer and cleanup:</strong> How the entry point is invoked, what calling convention and initialization reason are used, and how allocated resources and loaded dependencies are managed.</li>
+</ol>
+<p>The exact behavior of these stages must be described from Falcon's source code. The PE format defines the metadata and expected semantics, but it does not establish which features Falcon has implemented.</p>
+<p>Falcon is a PE/PE+ section-encryption and in-memory loading project. Besides processing PE images, it can inspect and display useful information about their internal structures, including section names, virtual addresses, import-table entries, and base-relocation information. Falcon also detects whether the input image is an executable (EXE) or a dynamic-link library (DLL).</p>
+<p><strong>Note:</strong> Falcon does not currently support PE files generated by the .NET toolchain. Make sure to use a native PE image when testing the project.</p>
+<h3 id="3-1-building-falcon">3.1 Building Falcon</h3>
+<p>First, clone the repository and navigate to the project directory:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">git</span><span style="color: #9ECBFF;"> clone https://github.com/xn0new/falcon.git</span></span>
+<span class="giallo-l"><span style="color: #79B8FF;">cd</span><span style="color: #9ECBFF;"> falcon</span></span></code></pre>
+<p>Build the release version using the provided Makefile:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">make</span><span style="color: #9ECBFF;"> release</span></span></code></pre>
+<p>If you want to build the test executable to verify Falcon's functionality, run:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">make</span><span style="color: #9ECBFF;"> test</span></span></code></pre>
+<p>The test target generates a PE executable at the following location:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="plain"><span class="giallo-l"><span>./build/test/falcon_test.exe</span></span></code></pre><h3 id="3-2-running-falcon">3.2 Running Falcon</h3>
+<p>To see the available command-line options, execute Falcon with the <code>-h</code> argument:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">./build/release/falcon</span><span style="color: #79B8FF;"> -h</span></span></code></pre>
+<p>Falcon requires you to explicitly specify the target architecture. Use <code>--x64</code> for 64-bit PE images or <code>--x86</code> for 32-bit PE images, followed by the input file path.</p>
+<p><strong>For x64 PE images:</strong></p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">./build/release/falcon</span><span style="color: #79B8FF;"> --x64</span><span style="color: #F97583;"> &lt;</span><span style="color: #9ECBFF;">path-to-pe-fil</span><span>e</span><span style="color: #F97583;">&gt;</span></span></code></pre>
+<p><strong>For x86 PE images:</strong></p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">./build/release/falcon</span><span style="color: #79B8FF;"> --x86</span><span style="color: #F97583;"> &lt;</span><span style="color: #9ECBFF;">path-to-pe-fil</span><span>e</span><span style="color: #F97583;">&gt;</span></span></code></pre>
+<p>For example, to process the test executable generated by <code>make test</code>:</p>
+<pre class="giallo" style="color: #E1E4E8; background-color: #24292E;" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: #B392F0;">./build/release/falcon</span><span style="color: #79B8FF;"> --x64</span><span style="color: #9ECBFF;"> ./build/test/falcon_test.exe</span></span></code></pre>
+<p>After successful execution, Falcon writes the resulting executable to an architecture-specific output directory:</p>
+<table><thead><tr><th style="text-align: center">Architecture</th><th>Output path</th></tr></thead><tbody>
+<tr><td style="text-align: center">x64</td><td><code>./build/stub/x64/falcon.exe</code></td></tr>
+<tr><td style="text-align: center">x86</td><td><code>./build/stub/x86/falcon.exe</code></td></tr>
+</tbody></table>
+<p>The output directories are kept separate to avoid mixing artifacts generated for different target architectures.</p>
+<p>For further details about Falcon's implementation and supported functionality, refer to the project's <a rel="external" href="https://github.com/xn0new/falcon">GitHub repository</a>. The source code provides the implementation details beyond the scope of this usage guide.</p>
+<h2 id="4-conclusion">4. Conclusion</h2>
+<p>A PE image is not just a collection of sections containing code and data. Its headers and data directories describe the information required to construct and initialize a process image. Base relocations adjust address-dependent values when the image is not mapped at its preferred base. The import directory and IAT connect the image to functions exported by other modules. Delay imports defer some of that work until a function is first called. The TLS directory describes per-thread data and callback routines that participate in image initialization and thread lifecycle events.</p>
+<p>These mechanisms are independent responsibilities. A loader that maps sections and jumps to the entry point may appear to work with a small test executable, but that does not make it compatible with general PE images. A reliable implementation must either support each relevant feature according to its format semantics or clearly document the limitations.</p>
+<hr />
+<h2 id="references">References</h2>
+<ul>
+<li><a rel="external" href="https://learn.microsoft.com/en-us/windows/win32/debug/pe-format">Microsoft Learn: PE Format</a></li>
+<li><a rel="external" href="https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain">Microsoft Learn: Dynamic-Link Library Entry-Point Function</a></li>
+<li><a rel="external" href="https://learn.microsoft.com/en-us/windows/win32/procthread/thread-local-storage">Microsoft Learn: Thread Local Storage</a></li>
+</ul>
+
+    </main>
+
+        <footer>
+            <hr text="&copy; Copyright 2026" />
+            <div class="footer-social-media">
+                <a id="toggle-theme"></a>
+                
+                
+                
+                
+                    
+                    <a href="https://github.com/xn0new" target="_blank">GitHub</a>
+                    
+                
+                
+            </div>
+        </footer>
+    </body>
+
+    
+    <script>
+        function switch_language(e) {
+            window.location.href = `/${e.value === default_language ? '' : e.value}`
+        }
+
+        function redirect(u) {
+            window.location.href = u
+        }
+
+        function toggle_prefers_color() {
+            localStorage.setItem('prefers-color', get_theme() === 'dark' ? 'light' : 'dark');
+            evaluate_prefers_color();
+        }
+
+        function init_toggle_theme() {
+            const el = document.getElementById('toggle-theme')
+            const renderState = () => {
+                // Icons from https://fonts.google.com/icons
+                el.innerHTML = get_theme() === 'dark'
+                    ? `<svg xmlns="http://www.w3.org/2000/svg" height="48" viewBox="0 96 960 960" width="48"><path d="M479.765 716Q538 716 579 675.235q41-40.764 41-99Q620 518 579.235 477q-40.764-41-99-41Q422 436 381 476.765q-41 40.764-41 99Q340 634 380.765 675q40.764 41 99 41Zm.235 60q-83 0-141.5-58.5T280 576q0-83 58.5-141.5T480 376q83 0 141.5 58.5T680 576q0 83-58.5 141.5T480 776ZM70 606q-12.75 0-21.375-8.675Q40 588.649 40 575.825 40 563 48.625 554.5T70 546h100q12.75 0 21.375 8.675 8.625 8.676 8.625 21.5 0 12.825-8.625 21.325T170 606H70Zm720 0q-12.75 0-21.375-8.675-8.625-8.676-8.625-21.5 0-12.825 8.625-21.325T790 546h100q12.75 0 21.375 8.675 8.625 8.676 8.625 21.5 0 12.825-8.625 21.325T890 606H790ZM479.825 296Q467 296 458.5 287.375T450 266V166q0-12.75 8.675-21.375 8.676-8.625 21.5-8.625 12.825 0 21.325 8.625T510 166v100q0 12.75-8.675 21.375-8.676 8.625-21.5 8.625Zm0 720q-12.825 0-21.325-8.62-8.5-8.63-8.5-21.38V886q0-12.75 8.675-21.375 8.676-8.625 21.5-8.625 12.825 0 21.325 8.625T510 886v100q0 12.75-8.675 21.38-8.676 8.62-21.5 8.62ZM240 378l-57-56q-9-9-8.629-21.603.37-12.604 8.526-21.5 8.896-8.897 21.5-8.897Q217 270 226 279l56 57q8 9 8 21t-8 20.5q-8 8.5-20.5 8.5t-21.5-8Zm494 495-56-57q-8-9-8-21.375T678.5 774q8.5-9 20.5-9t21 9l57 56q9 9 8.629 21.603-.37 12.604-8.526 21.5-8.896 8.897-21.5 8.897Q743 882 734 873Zm-56-495q-9-9-9-21t9-21l56-57q9-9 21.603-8.629 12.604.37 21.5 8.526 8.897 8.896 8.897 21.5Q786 313 777 322l-57 56q-8 8-20.364 8-12.363 0-21.636-8ZM182.897 873.103q-8.897-8.896-8.897-21.5Q174 839 183 830l57-56q8.8-9 20.9-9 12.1 0 20.709 9Q291 783 291 795t-9 21l-56 57q-9 9-21.603 8.629-12.604-.37-21.5-8.526ZM480 576Z"/></svg>`
+                    : `<svg xmlns="http://www.w3.org/2000/svg" height="48" viewBox="0 96 960 960" width="48"><path d="M480 936q-150 0-255-105T120 576q0-150 105-255t255-105q8 0 17 .5t23 1.5q-36 32-56 79t-20 99q0 90 63 153t153 63q52 0 99-18.5t79-51.5q1 12 1.5 19.5t.5 14.5q0 150-105 255T480 936Zm0-60q109 0 190-67.5T771 650q-25 11-53.667 16.5Q688.667 672 660 672q-114.689 0-195.345-80.655Q384 510.689 384 396q0-24 5-51.5t18-62.5q-98 27-162.5 109.5T180 576q0 125 87.5 212.5T480 876Zm-4-297Z"/></svg>`
+                evaluate_prefers_color()
+            }
+            el.onclick = () => {
+                localStorage.setItem('prefers-color', get_theme() === 'dark' ? 'light' : 'dark');
+                renderState()
+            }
+            renderState()
+        }
+
+        init_toggle_theme()
+    </script>
+    
+</html>
